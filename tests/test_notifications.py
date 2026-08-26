@@ -91,6 +91,16 @@ class FakeArr:
         return {"queue": self.queue, "has_file": self.has_file}
 
 
+class RecordingEvents:
+    """Stands in for EventDispatcher; records dispatched events for assertions."""
+
+    def __init__(self):
+        self.dispatched = []
+
+    async def dispatch(self, event, data):
+        self.dispatched.append((event, data))
+
+
 class FakeBot:
     def __init__(
         self,
@@ -103,6 +113,7 @@ class FakeBot:
         track_external=True,
     ):
         self.store = store
+        self.events = RecordingEvents()
         self.seerr = seerr
         self.config = SimpleNamespace(poll_interval_seconds=60)
         self.runtime = SimpleNamespace(
@@ -497,7 +508,7 @@ async def test_webhook_adopts_external_request_and_dms(store):
     tracked = await store.get_tracked(555)
     assert tracked is not None
     assert tracked.source == "seerr"
-    assert tracked.discord_id == "42"
+    assert tracked.external_id == "42"
     assert tracked.title == "Title 603"
     assert tracked.notified_available
     assert [uid for uid, _ in bot.sent] == [42]
@@ -597,3 +608,57 @@ async def test_sweep_adopts_only_newer_than_cursor(store):
     assert adopted is not None and not adopted.notified_available
     assert await store.get_tracked(6) is None  # older than the cursor
     assert await store.get_setting(EXTERNAL_CURSOR_KEY) == "2026-08-02T00:00:00.000Z"
+
+
+# -- outbound events ---------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_events_dispatched_even_when_dms_off(store):
+    """Webhook events fire on the first transition regardless of DM toggles."""
+    await _track(store)
+    info = RequestInfo(id=10, request_status=REQUEST_PENDING, media_status=STATUS_AVAILABLE, media_type="movie", tmdb_id=603)
+    bot = FakeBot(store, FakeSeerr(info), notify_available=False)
+    svc = NotificationService(bot)
+
+    await svc._poll()
+    assert bot.sent == []  # no DM
+    events = [e for e, _ in bot.events.dispatched]
+    assert events == ["request_available"]
+    _, data = bot.events.dispatched[0]
+    assert data["request_id"] == 10 and data["title"] == "The Matrix"
+    assert data["requester"] == {"platform": "discord", "external_id": "42"}
+
+    # Already finalised: another poll must not re-dispatch.
+    await svc._poll()
+    assert [e for e, _ in bot.events.dispatched] == ["request_available"]
+
+
+@pytest.mark.asyncio
+async def test_declined_event_for_non_discord_requester(store):
+    """An HA-originated request fires the event but never attempts a Discord DM."""
+    await store.add_tracked_request(10, "ha-1", "movie", 603, "The Matrix", None, platform="ha")
+    info = RequestInfo(id=10, request_status=REQUEST_DECLINED, media_status=None, media_type="movie", tmdb_id=603)
+    bot = FakeBot(store, FakeSeerr(info))
+    svc = NotificationService(bot)
+
+    await svc._poll()
+
+    assert bot.sent == []
+    event, data = bot.events.dispatched[0]
+    assert event == "request_declined"
+    assert data["requester"] == {"platform": "ha", "external_id": "ha-1"}
+
+
+@pytest.mark.asyncio
+async def test_issue_resolved_event_dispatched_once(store):
+    await store.add_tracked_issue(5, "42", "movie", 603, "The Matrix", 1, "m", 1)
+    bot = FakeBot(store, FakeSeerr(issues=[_issue(5)]), notify_issue_resolved=False)
+    svc = NotificationService(bot)
+
+    await svc._poll()
+    await svc._poll()
+
+    events = [e for e, _ in bot.events.dispatched]
+    assert events == ["issue_resolved"]
+    assert bot.events.dispatched[0][1]["issue_id"] == 5

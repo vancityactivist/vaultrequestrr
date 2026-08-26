@@ -25,7 +25,7 @@ async def test_save_and_get(store):
 
     link = await store.get("123")
     assert link is not None
-    assert link.discord_id == "123"
+    assert link.external_id == "123"
     assert link.seerr_user_id == 7
     assert link.plex_username == "plexuser"
     assert link.email == "p@example.com"
@@ -36,7 +36,7 @@ async def test_save_and_get(store):
 async def test_get_by_seerr_user_reverse_lookup(store):
     await store.save("123", 7, "neo", "neo@example.com")
     link = await store.get_by_seerr_user(7)
-    assert link is not None and link.discord_id == "123"
+    assert link is not None and link.external_id == "123"
     assert await store.get_by_seerr_user(999) is None
 
 
@@ -82,7 +82,7 @@ async def test_get_tracked_and_list_for_user(store):
     assert await store.get_tracked(404) is None
 
     mine = await store.list_tracked_for("42")
-    assert {t.request_id for t in mine} == {1, 2}  # filtered by discord_id
+    assert {t.request_id for t in mine} == {1, 2}  # filtered by identity
     assert mine[0].request_id == 2  # newest first (created_at DESC, id 2 after id 1)
 
 
@@ -93,7 +93,7 @@ async def test_get_tracked_and_list_for_user(store):
 async def test_tracked_issue_roundtrip_and_pending(store):
     await store.add_tracked_issue(
         issue_id=5,
-        discord_id="123",
+        external_id="123",
         media_type="movie",
         tmdb_id=603,
         title="The Matrix",
@@ -108,13 +108,13 @@ async def test_tracked_issue_roundtrip_and_pending(store):
     assert recent[0].title == "The Matrix" and recent[0].message == "no subs"
 
     one = await store.get_tracked_issue(5)
-    assert one is not None and one.discord_id == "123" and not one.notified_resolved
+    assert one is not None and one.external_id == "123" and not one.notified_resolved
 
 
 @pytest.mark.asyncio
 async def test_tracked_issue_stores_season_and_episode(store):
     await store.add_tracked_issue(
-        issue_id=8, discord_id="1", media_type="tv", tmdb_id=95396, title="Severance",
+        issue_id=8, external_id="1", media_type="tv", tmdb_id=95396, title="Severance",
         issue_type=1, message="bad ep", status=1, problem_season=1, problem_episode=2,
     )
     one = await store.get_tracked_issue(8)
@@ -159,6 +159,89 @@ async def test_migration_adds_episode_columns_to_old_db(tmp_path):
         assert one.problem_season == 2 and one.problem_episode == 3
     finally:
         await s.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_invite_limit", [True, False])
+async def test_migration_rebuilds_legacy_account_links(tmp_path, with_invite_limit):
+    """A discord_id-keyed database is rebuilt to (platform, external_id) intact."""
+    import aiosqlite
+
+    limit_col = ", invite_limit INTEGER" if with_invite_limit else ""
+    limit_insert = ", 5" if with_invite_limit else ""
+    path = str(tmp_path / "old.sqlite3")
+    async with aiosqlite.connect(path) as db:
+        await db.execute(
+            f"""
+            CREATE TABLE account_links (
+                discord_id TEXT PRIMARY KEY, seerr_user_id INTEGER NOT NULL,
+                plex_username TEXT, email TEXT, linked_at TEXT NOT NULL{limit_col}
+            )
+            """
+        )
+        await db.execute(
+            "INSERT INTO account_links VALUES "
+            f"('42', 7, 'alice', 'a@e.com', '2026-01-01T00:00:00+00:00'{limit_insert})"
+        )
+        await db.commit()
+
+    s = LinkStore(path)
+    await s.connect()
+    try:
+        link = await s.get("42")
+        assert link is not None and link.platform == "discord"
+        assert link.seerr_user_id == 7 and link.plex_username == "alice"
+        assert link.invite_limit == (5 if with_invite_limit else None)
+        # The same external id on another platform is a separate link now.
+        await s.save("42", 9, "bob", "b@e.com", platform="ha")
+        assert (await s.get("42", "ha")).seerr_user_id == 9
+        assert (await s.get("42")).seerr_user_id == 7
+    finally:
+        await s.close()
+
+
+@pytest.mark.asyncio
+async def test_platform_scoped_links_and_reverse_lookup_prefers_discord(store):
+    await store.save("42", 7, "alice", "a@e.com", platform="ha")
+    assert await store.get("42") is None  # discord namespace is separate
+    assert (await store.get_by_seerr_user(7)).platform == "ha"
+    await store.save("42", 7, "alice", "a@e.com")
+    assert (await store.get_by_seerr_user(7)).platform == "discord"
+    await store.remove("42", "ha")
+    assert await store.get("42", "ha") is None
+    assert (await store.get("42")).seerr_user_id == 7
+
+
+@pytest.mark.asyncio
+async def test_tracked_platform_roundtrip(store):
+    await store.add_tracked_request(1, "u1", "movie", 603, "M", None, platform="ha")
+    await store.add_tracked_request(2, "u1", "movie", 604, "R", None)
+    assert (await store.get_tracked(1)).platform == "ha"
+    mine = await store.list_tracked_for("u1", platform="ha")
+    assert [t.request_id for t in mine] == [1]
+    await store.add_tracked_issue(5, "u1", "movie", 603, "M", 1, "m", 1, platform="ha")
+    assert (await store.get_tracked_issue(5)).platform == "ha"
+
+
+# -- API keys ---------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_api_key_lifecycle(store):
+    key, token = await store.create_api_key("Home Assistant")
+    assert token.startswith("vrk_")
+
+    verified = await store.verify_api_key(token)
+    assert verified is not None and verified.id == key.id
+    assert verified.last_used_at is not None
+    assert await store.verify_api_key("vrk_wrong") is None
+
+    listed = await store.list_api_keys()
+    assert [k.name for k in listed] == ["Home Assistant"]
+
+    await store.delete_api_key(key.id)
+    assert await store.verify_api_key(token) is None
+    assert await store.list_api_keys() == []
 
 
 @pytest.mark.asyncio

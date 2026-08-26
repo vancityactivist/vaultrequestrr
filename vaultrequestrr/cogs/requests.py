@@ -339,7 +339,7 @@ class RequestCog(commands.Cog):
         if request_id is not None:
             await self.bot.store.add_tracked_request(
                 request_id=int(request_id),
-                discord_id=str(interaction.user.id),
+                external_id=str(interaction.user.id),
                 media_type=media_type,
                 tmdb_id=result.tmdb_id,
                 title=result.title,

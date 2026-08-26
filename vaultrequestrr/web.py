@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from aiohttp import web
 
 from .arr import ArrClient, ArrError
+from .events import dispatch_request_decision
 from .linking import LinkStatus
 from .logbuffer import get_records
 from .plex import PlexAuth, PlexError
@@ -91,9 +92,17 @@ class WebDashboard:
                 web.post("/settings/plex/server", self.plex_server_action),
                 web.post("/settings/plex", self.plex_invites_action),
                 web.post("/settings/plex/disconnect", self.plex_disconnect_action),
+                web.post("/settings/api/create", self.api_key_create_action),
+                web.post("/settings/api/delete", self.api_key_delete_action),
+                web.post("/settings/webhooks/delete", self.webhook_delete_action),
                 web.post("/webhook/seerr", self.seerr_webhook),
             ]
         )
+        # The JSON API lives under /api/v1 with its own bearer-token auth
+        # (see _auth_middleware, which passes /api/ requests straight through).
+        from .api import build_api_app
+
+        app.add_subapp("/api/v1", build_api_app(self.bot))
         return app
 
     async def start(self) -> None:
@@ -112,8 +121,11 @@ class WebDashboard:
     @web.middleware
     async def _auth_middleware(self, request: web.Request, handler):
         # The webhook authenticates with its own shared secret, not the session.
-        # The logo is public so it loads on the login page too.
+        # The logo is public so it loads on the login page too. The JSON API
+        # under /api/ enforces its own bearer-token auth in its sub-app.
         if request.path in ("/login", "/webhook/seerr", "/icon.png"):
+            return await handler(request)
+        if request.path.startswith("/api/"):
             return await handler(request)
         token = request.cookies.get(COOKIE)
         if token and token in self._sessions:
@@ -251,18 +263,23 @@ class WebDashboard:
         rows = ""
         for link in links:
             who = html.escape(link.plex_username or link.email or "—")
-            used = await self.bot.store.count_invites(link.discord_id)
+            used = await self.bot.store.count_invites(link.external_id)
             effective = link.invite_limit if link.invite_limit is not None else global_limit
             override_val = "" if link.invite_limit is None else str(link.invite_limit)
             placeholder = f"default ({html.escape(str(global_limit))})"
+            ident_fields = (
+                f'<input type="hidden" name="platform" value="{html.escape(link.platform)}">'
+                f'<input type="hidden" name="external_id" value="{html.escape(link.external_id)}">'
+            )
             rows += f"""
             <tr>
-              <td><code>{html.escape(link.discord_id)}</code></td>
+              <td>{html.escape(link.platform)}</td>
+              <td><code>{html.escape(link.external_id)}</code></td>
               <td>{who}</td>
               <td>{link.seerr_user_id}</td>
               <td>{used} / {html.escape(str(effective))}
                 <form method="post" action="/links/limit" class="inline">
-                  <input type="hidden" name="discord_id" value="{html.escape(link.discord_id)}">
+                  {ident_fields}
                   <input type="number" name="limit" min="0" value="{override_val}" placeholder="{placeholder}" style="width:7em">
                   <button>Set</button>
                 </form>
@@ -270,25 +287,25 @@ class WebDashboard:
               <td>{html.escape(link.linked_at[:19])}</td>
               <td class="actions">
                 <form method="post" action="/links/unlink" onsubmit="return confirm('Unlink this user?')">
-                  <input type="hidden" name="discord_id" value="{html.escape(link.discord_id)}">
+                  {ident_fields}
                   <button class="danger">Unlink</button>
                 </form>
                 <form method="post" action="/links/remap" class="inline">
-                  <input type="hidden" name="discord_id" value="{html.escape(link.discord_id)}">
+                  {ident_fields}
                   <input type="text" name="plex_identity" placeholder="new plex username/email" required>
                   <button>Remap</button>
                 </form>
               </td>
             </tr>"""
         if not links:
-            rows = _empty_row(6, "No linked users yet.", "link")
+            rows = _empty_row(7, "No linked users yet.", "link")
 
         body = f"""
         {_flash(request)}
         <div class="card">
           <h2>Linked accounts ({len(links)})</h2>
           <table>
-            <thead><tr><th>Discord ID</th><th>Plex/Seerr</th><th>Seerr ID</th><th>Invites (used / limit)</th><th>Linked</th><th>Actions</th></tr></thead>
+            <thead><tr><th>Platform</th><th>User ID</th><th>Plex/Seerr</th><th>Seerr ID</th><th>Invites (used / limit)</th><th>Linked</th><th>Actions</th></tr></thead>
             <tbody>{rows}</tbody>
           </table>
           <p class="muted small">Leave an invite limit blank to use the global default
@@ -299,8 +316,11 @@ class WebDashboard:
 
     async def activity_page(self, request: web.Request) -> web.Response:
         items = await self.bot.store.recent_tracked(100)
-        # One query for all links so each row can show the Seerr id (Discord on hover).
-        link_by_discord = {link.discord_id: link for link in await self.bot.store.list_links()}
+        # One query for all links so each row can show the Seerr id (platform id on hover).
+        link_by_identity = {
+            (link.platform, link.external_id): link
+            for link in await self.bot.store.list_links()
+        }
         tz = self.bot.runtime.display_timezone
         rows = ""
         for it in items:
@@ -308,7 +328,7 @@ class WebDashboard:
             <tr>
               <td>{html.escape((it.title or '—'))}</td>
               <td>{html.escape(it.media_type)}</td>
-              <td>{_requester_cell(it.discord_id, link_by_discord.get(it.discord_id))}</td>
+              <td>{_requester_cell(it, link_by_identity.get((it.platform, it.external_id)))}</td>
               <td>{_status_badge(it)}</td>
               <td>{html.escape(_format_utc(it.created_at, tz))}</td>
               <td class="actions"><button class="detailtoggle" data-id="{it.request_id}" aria-expanded="false">Details</button></td>
@@ -482,6 +502,7 @@ class WebDashboard:
             request_status=REQUEST_APPROVED if approve else REQUEST_DECLINED,
             notified_declined=None if approve else True,
         )
+        await dispatch_request_decision(self.bot, request_id, approved=approve)
         verb = "approved" if approve else "declined"
         raise web.HTTPFound("/approvals?msg=" + _q(f"Request {verb}."))
 
@@ -508,10 +529,10 @@ class WebDashboard:
                 else '<span class="badge pend">Open</span>'
             )
             type_label = ISSUE_TYPE_LABELS.get(it.issue_type or 0, "—")
-            who = it.discord_id
-            link = await self.bot.store.get(it.discord_id)
+            who = it.external_id
+            link = await self.bot.store.get(it.external_id, it.platform)
             if link is not None:
-                who = link.plex_username or link.email or it.discord_id
+                who = link.plex_username or link.email or it.external_id
             action = "reopen" if resolved else "resolve"
             action_label = "Reopen" if resolved else "Resolve"
             remove_form = ""
@@ -653,6 +674,7 @@ class WebDashboard:
         anime_card = await self._anime_card()
         arr_card = await self._arr_card()
         plex_card = await self._plex_card()
+        api_card = await self._api_keys_card()
 
         seerr_card = f"""
         <div class="card">
@@ -703,6 +725,7 @@ class WebDashboard:
             ("notifications", "Notifications", "mail", webhook_card),
             ("services", "Services", "server", arr_card + anime_card),
             ("plex", "Plex", "link", plex_card),
+            ("api", "API", "settings", api_card),
         ]
         subnav = "".join(
             f'<a class="subtab" data-tab="{tab}" href="#{tab}">{_icon(icon, 16)}<span>{label}</span></a>'
@@ -757,6 +780,104 @@ class WebDashboard:
             the first-run default).</p>
         </div>
         """
+
+    async def _api_keys_card(self) -> str:
+        """Manage bearer keys for the /api/v1 REST API (Home Assistant, scripts)."""
+        keys = await self.bot.store.list_api_keys()
+        rows = ""
+        for key in keys:
+            last_used = key.last_used_at[:19] if key.last_used_at else "never"
+            rows += f"""
+            <tr>
+              <td>{html.escape(key.name)}</td>
+              <td>{html.escape(key.created_at[:19])}</td>
+              <td>{html.escape(last_used)}</td>
+              <td class="actions">
+                <form method="post" action="/settings/api/delete" onsubmit="return confirm('Revoke this API key? Anything using it stops working immediately.')">
+                  <input type="hidden" name="key_id" value="{html.escape(key.id)}">
+                  <button class="danger">Revoke</button>
+                </form>
+              </td>
+            </tr>"""
+        if not keys:
+            rows = _empty_row(4, "No API keys yet.", "settings")
+        return f"""
+        <div class="card">
+          <h2>API keys</h2>
+          <table>
+            <thead><tr><th>Name</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+            <tbody>{rows}</tbody>
+          </table>
+          <form method="post" action="/settings/api/create">
+            <label class="field">New key name
+              <input type="text" name="name" placeholder="e.g. Home Assistant" required>
+            </label>
+            <button type="submit">Create key</button>
+          </form>
+          <p class="muted small">Keys authenticate the JSON API at <code>/api/v1</code>
+            (send as <code>Authorization: Bearer …</code>). The token is shown once at
+            creation — only a hash is stored.</p>
+        </div>
+        {await self._webhooks_card()}
+        """
+
+    async def _webhooks_card(self) -> str:
+        """Outbound event webhooks (registered by API clients, e.g. Home Assistant)."""
+        hooks = await self.bot.store.list_outbound_webhooks()
+        rows = ""
+        for hook in hooks:
+            rows += f"""
+            <tr>
+              <td><code>{html.escape(hook.url)}</code></td>
+              <td>{html.escape(hook.created_at[:19])}</td>
+              <td class="actions">
+                <form method="post" action="/settings/webhooks/delete" onsubmit="return confirm('Remove this webhook? The subscriber stops receiving events immediately.')">
+                  <input type="hidden" name="hook_id" value="{html.escape(hook.id)}">
+                  <button class="danger">Remove</button>
+                </form>
+              </td>
+            </tr>"""
+        if not hooks:
+            rows = _empty_row(3, "No event webhooks registered.", "mail")
+        return f"""
+        <div class="card">
+          <h2>Event webhooks</h2>
+          <table>
+            <thead><tr><th>URL</th><th>Registered</th><th></th></tr></thead>
+            <tbody>{rows}</tbody>
+          </table>
+          <p class="muted small">Request/issue events (approval needed, available, declined,
+            issue filed/resolved) are POSTed to these URLs, signed with a per-webhook secret.
+            Clients register themselves via <code>POST /api/v1/webhooks</code> — the Home
+            Assistant integration does this during setup.</p>
+        </div>
+        """
+
+    async def webhook_delete_action(self, request: web.Request) -> web.Response:
+        data = await request.post()
+        hook_id = str(data.get("hook_id", ""))
+        if hook_id:
+            await self.bot.store.remove_outbound_webhook(hook_id)
+        raise web.HTTPFound("/settings?msg=" + _q("Webhook removed.") + "#api")
+
+    async def api_key_create_action(self, request: web.Request) -> web.Response:
+        data = await request.post()
+        name = str(data.get("name", "")).strip()
+        if not name:
+            raise web.HTTPFound("/settings?msg=" + _q("Give the key a name.") + "#api")
+        _, token = await self.bot.store.create_api_key(name)
+        raise web.HTTPFound(
+            "/settings?msg="
+            + _q(f"Key created — copy it now, it won't be shown again: {token}")
+            + "#api"
+        )
+
+    async def api_key_delete_action(self, request: web.Request) -> web.Response:
+        data = await request.post()
+        key_id = str(data.get("key_id", ""))
+        if key_id:
+            await self.bot.store.delete_api_key(key_id)
+        raise web.HTTPFound("/settings?msg=" + _q("API key revoked.") + "#api")
 
     async def _admins_card(self) -> str:
         """Manage approver Discord ids + the optional approvals channel."""
@@ -987,18 +1108,20 @@ class WebDashboard:
 
     async def unlink_action(self, request: web.Request) -> web.Response:
         data = await request.post()
-        discord_id = str(data.get("discord_id", ""))
-        if discord_id:
-            await self.bot.linker.unlink(discord_id)
+        external_id = str(data.get("external_id", ""))
+        platform = str(data.get("platform", "")) or "discord"
+        if external_id:
+            await self.bot.linker.unlink(external_id, platform)
         raise web.HTTPFound("/links?msg=" + _q("Unlinked."))
 
     async def remap_action(self, request: web.Request) -> web.Response:
         data = await request.post()
-        discord_id = str(data.get("discord_id", ""))
+        external_id = str(data.get("external_id", ""))
+        platform = str(data.get("platform", "")) or "discord"
         identity = str(data.get("plex_identity", "")).strip()
-        if not (discord_id and identity):
+        if not (external_id and identity):
             raise web.HTTPFound("/links?msg=" + _q("Missing fields."))
-        result = await self.bot.linker.link(discord_id, identity)
+        result = await self.bot.linker.link(external_id, identity, platform)
         if result.status is LinkStatus.LINKED:
             who = result.user.plex_username or result.user.email or result.user.id
             raise web.HTTPFound("/links?msg=" + _q(f"Remapped to {who}."))
@@ -1008,12 +1131,13 @@ class WebDashboard:
 
     async def limit_action(self, request: web.Request) -> web.Response:
         data = await request.post()
-        discord_id = str(data.get("discord_id", ""))
+        external_id = str(data.get("external_id", ""))
+        platform = str(data.get("platform", "")) or "discord"
         raw = str(data.get("limit", "")).strip()
-        if not discord_id:
+        if not external_id:
             raise web.HTTPFound("/links?msg=" + _q("Missing user."))
         limit = int(raw) if raw.isdigit() else None  # blank clears the override
-        await self.bot.store.set_invite_limit(discord_id, limit)
+        await self.bot.store.set_invite_limit(external_id, limit, platform)
         note = "Invite limit cleared (uses default)." if limit is None else f"Invite limit set to {limit}."
         raise web.HTTPFound("/links?msg=" + _q(note))
 
@@ -2155,15 +2279,16 @@ def _status_badge(tracked) -> str:  # type: ignore[no-untyped-def]
     return '<span class="badge pend">Pending</span>'
 
 
-def _requester_cell(discord_id: str, link) -> str:  # type: ignore[no-untyped-def]
-    """Show the Seerr account name, with the Discord id on hover (falls back to Discord)."""
+def _requester_cell(tracked, link) -> str:  # type: ignore[no-untyped-def]
+    """Show the Seerr account name, with the platform id on hover."""
+    ident = f"{tracked.platform} ID: {tracked.external_id}"
     if link is not None:
         name = link.plex_username or link.email or f"Seerr #{link.seerr_user_id}"
-        tip = f"Discord ID: {discord_id} · Seerr #{link.seerr_user_id}"
+        tip = f"{ident} · Seerr #{link.seerr_user_id}"
         return f'<span class="who" title="{html.escape(tip)}">{html.escape(name)}</span>'
     return (
-        f'<code class="who" title="Discord ID: {html.escape(discord_id)} · no linked Seerr account">'
-        f'{html.escape(discord_id)}</code>'
+        f'<code class="who" title="{html.escape(ident)} · no linked Seerr account">'
+        f'{html.escape(tracked.external_id)}</code>'
     )
 
 
