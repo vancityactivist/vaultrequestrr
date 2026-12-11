@@ -23,7 +23,15 @@ jobs:
           cache: pip
 
       - name: Install dependencies
-        run: pip install -r requirements-dev.txt
+        # Locked runtime deps first (what the Docker image ships), then test tools.
+        run: |
+          pip install --require-hashes -r requirements.txt
+          pip install -r requirements-dev.txt
+
+      - name: Audit dependencies for known vulnerabilities
+        run: |
+          pip install pip-audit
+          pip-audit -r requirements.txt --require-hashes --disable-pip
 
       - name: Run tests
         run: pytest -q

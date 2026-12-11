@@ -10,7 +10,8 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Hash-locked: every package version and file is pinned (see requirements.in).
+RUN pip install --no-cache-dir --require-hashes -r requirements.txt
 
 COPY vaultrequestrr ./vaultrequestrr
 

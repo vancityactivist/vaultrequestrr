@@ -190,3 +190,28 @@ async def test_share_already_shared_maps_to_friendly_error():
             await client.share("dup@example.com", [99])
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_get_account_reads_verified_identity():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v2/user"
+        assert request.headers["X-Plex-Token"] == "tok"
+        return httpx.Response(200, json={"id": 555, "username": "alice", "email": "a@example.com"})
+
+    auth = auth_with(handler)
+    try:
+        account = await auth.get_account("tok", "cid")
+    finally:
+        await auth.aclose()
+    assert (account.id, account.username, account.email) == (555, "alice", "a@example.com")
+
+
+@pytest.mark.asyncio
+async def test_get_account_rejected_token_raises():
+    auth = auth_with(lambda request: httpx.Response(401, json={"errors": [{"message": "bad"}]}))
+    try:
+        with pytest.raises(PlexError):
+            await auth.get_account("tok", "cid")
+    finally:
+        await auth.aclose()

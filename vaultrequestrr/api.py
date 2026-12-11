@@ -297,7 +297,7 @@ class ApiV1:
         plex_identity = str(body.get("plex_identity") or "").strip()
         if not plex_identity:
             raise ApiError(400, "missing_plex_identity", "'plex_identity' is required.")
-        result = await self.bot.linker.link(external_id, plex_identity, platform)
+        result = await self.bot.linker.link_by_identity(external_id, plex_identity, platform)
         if result.status is LinkStatus.NOT_FOUND:
             raise ApiError(
                 404, "no_matching_user",

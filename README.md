@@ -26,9 +26,10 @@ falls through to a single default user (or fails) and per-user quotas stop
 working.
 
 VaultRequestrr fixes this without any admin busywork: the first time a user
-requests something, the bot asks for their Plex username/email, resolves it to a
-Seerr user, remembers the link, and from then on submits every request as that
-user.
+requests something, the bot asks them to **sign in with Plex**, resolves that
+verified Plex account to its Seerr user, remembers the link, and from then on
+submits every request as that user. Because the user has to prove they own the
+Plex account, nobody can link themselves to someone else's account.
 
 ## Features
 
@@ -102,9 +103,20 @@ and every environment variable is documented in the
 ## Development
 
 ```bash
-pip install -r requirements.txt pytest
+pip install -r requirements-dev.txt
 pytest
 ```
+
+Runtime dependencies are declared as ranges in `requirements.in` and locked, with
+hashes, in `requirements.txt` (what the Docker image installs). After changing
+`requirements.in`, regenerate the lock with Python 3.12:
+
+```bash
+pip-compile --generate-hashes --strip-extras --output-file=requirements.txt requirements.in
+```
+
+Dependabot opens weekly update PRs against `dev`, and CI runs `pip-audit` on the
+locked set.
 
 See [Development](https://github.com/vancityactivist/vaultrequestrr/wiki/Development)
 for the project layout and CI/release notes.

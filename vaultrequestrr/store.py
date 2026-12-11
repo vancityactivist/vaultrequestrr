@@ -374,6 +374,18 @@ class LinkStore:
             row = await cursor.fetchone()
         return _row_to_link(row) if row else None
 
+    async def find_other_link(
+        self, seerr_user_id: int, external_id: str, platform: str = PLATFORM_DISCORD
+    ) -> AccountLink | None:
+        """A link to `seerr_user_id` held by a *different* identity on the same platform."""
+        async with self._conn.execute(
+            "SELECT * FROM account_links"
+            " WHERE seerr_user_id = ? AND platform = ? AND external_id != ? LIMIT 1",
+            (seerr_user_id, platform, external_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return _row_to_link(row) if row else None
+
     async def remove(self, external_id: str, platform: str = PLATFORM_DISCORD) -> None:
         await self._conn.execute(
             "DELETE FROM account_links WHERE platform = ? AND external_id = ?",

@@ -1121,7 +1121,7 @@ class WebDashboard:
         identity = str(data.get("plex_identity", "")).strip()
         if not (external_id and identity):
             raise web.HTTPFound("/links?msg=" + _q("Missing fields."))
-        result = await self.bot.linker.link(external_id, identity, platform)
+        result = await self.bot.linker.link_by_identity(external_id, identity, platform)
         if result.status is LinkStatus.LINKED:
             who = result.user.plex_username or result.user.email or result.user.id
             raise web.HTTPFound("/links?msg=" + _q(f"Remapped to {who}."))
