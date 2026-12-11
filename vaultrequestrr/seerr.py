@@ -756,6 +756,16 @@ class SeerrClient:
 
     # -- arr (Radarr/Sonarr) integration -----------------------------------
 
+    async def get_media_id(self, media_type: MediaType, tmdb_id: int) -> int | None:
+        """The internal Seerr media DB id (mediaInfo.id) for an in-library title.
+
+        None when Seerr doesn't track the title yet — issues can only be filed
+        against in-library media.
+        """
+        endpoint = "tv" if media_type == "tv" else "movie"
+        data = await self._get(f"{endpoint}/{tmdb_id}")
+        return (data.get("mediaInfo") or {}).get("id")
+
     async def get_media_service(
         self, media_type: MediaType, tmdb_id: int
     ) -> tuple[int | None, int | None]:

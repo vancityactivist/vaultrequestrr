@@ -160,7 +160,7 @@ class IssueCog(commands.Cog):
         if issue_id is not None:
             await self.bot.store.add_tracked_issue(
                 issue_id=int(issue_id),
-                discord_id=discord_id,
+                external_id=discord_id,
                 media_type=result.media_type,
                 tmdb_id=result.tmdb_id,
                 title=result.title,

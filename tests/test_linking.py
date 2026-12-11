@@ -195,7 +195,7 @@ async def test_plex_link_never_matches_display_name(store):
 async def test_plex_link_refuses_account_claimed_by_someone_else(store):
     from vaultrequestrr.plex import PlexAccount
 
-    await store.save(discord_id="owner", seerr_user_id=1, plex_username="alice_plex", email=None)
+    await store.save(external_id="owner", seerr_user_id=1, plex_username="alice_plex", email=None)
     seerr, linker = plex_linker(store, "tok", PlexAccount(id=111, username="alice_plex", email=None))
     try:
         start = await linker.start_plex_link()
@@ -207,3 +207,19 @@ async def test_plex_link_refuses_account_claimed_by_someone_else(store):
     assert result.status is LinkStatus.CLAIMED
     assert not await linker.is_linked("intruder")
     assert again.status is LinkStatus.LINKED
+
+
+@pytest.mark.asyncio
+async def test_plex_link_allows_same_person_on_another_platform(store):
+    from vaultrequestrr.plex import PlexAccount
+
+    # An admin-created Home Assistant link to Alice must not block Alice's Discord sign-in.
+    await store.save(external_id="ha-user", seerr_user_id=1, plex_username="alice_plex",
+                     email=None, platform="ha")
+    seerr, linker = plex_linker(store, "tok", PlexAccount(id=111, username="alice_plex", email=None))
+    try:
+        start = await linker.start_plex_link()
+        result = await linker.complete_plex_link("discord-alice", start)
+    finally:
+        await seerr.aclose()
+    assert result.status is LinkStatus.LINKED

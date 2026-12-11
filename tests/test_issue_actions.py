@@ -33,7 +33,7 @@ async def store(tmp_path):
 
 async def _add_issue(store, issue_id=5, *, season=None, episode=None):
     await store.add_tracked_issue(
-        issue_id=issue_id, discord_id="42", media_type="movie", tmdb_id=603,
+        issue_id=issue_id, external_id="42", media_type="movie", tmdb_id=603,
         title="The Matrix", issue_type=1, message="frozen", status=ISSUE_OPEN,
         problem_season=season, problem_episode=episode,
     )
@@ -107,9 +107,20 @@ class FakeArr:
         return self._result
 
 
+class RecordingEvents:
+    """Stands in for EventDispatcher; records dispatched events for assertions."""
+
+    def __init__(self):
+        self.dispatched = []
+
+    async def dispatch(self, event, data):
+        self.dispatched.append((event, data))
+
+
 class FakeBot:
     def __init__(self, store, seerr, *, arr=None, admins=(1,), channel_id=None):
         self.store = store
+        self.events = RecordingEvents()
         self.seerr = seerr
         self.arr = arr
         self._admins = set(admins)

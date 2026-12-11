@@ -9,6 +9,7 @@ from discord.ext import commands
 
 from .arr import ArrManager
 from .config import Config
+from .events import EventDispatcher
 from .linking import AccountLinker
 from .notifications import NotificationService
 from .plex import PlexClient
@@ -33,6 +34,7 @@ class VaultRequestrr(commands.Bot):
             self.seerr, self.store, plex_client_id=self.plex_client_id
         )
         self.arr = ArrManager(self)
+        self.events = EventDispatcher(self)
         self.notifications = NotificationService(self)
         self.web = WebDashboard(self)
         self.plex: PlexClient | None = None

@@ -54,9 +54,20 @@ class FakeSeerr:
         self.declined.append(request_id)
 
 
+class RecordingEvents:
+    """Stands in for EventDispatcher; records dispatched events for assertions."""
+
+    def __init__(self):
+        self.dispatched = []
+
+    async def dispatch(self, event, data):
+        self.dispatched.append((event, data))
+
+
 class FakeBot:
     def __init__(self, store, seerr, *, admins=(1,), channel_id=None):
         self.store = store
+        self.events = RecordingEvents()
         self.seerr = seerr
         self._admins = set(admins)
         self._channel_id = channel_id
