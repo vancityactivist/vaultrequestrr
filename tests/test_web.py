@@ -87,9 +87,20 @@ class FakeNotifications:
         self.issues.append(issue_id)
 
 
+class RecordingEvents:
+    """Stands in for EventDispatcher; records dispatched events for assertions."""
+
+    def __init__(self):
+        self.dispatched = []
+
+    async def dispatch(self, event, data):
+        self.dispatched.append((event, data))
+
+
 class FakeBot:
     def __init__(self, store):
         self.store = store
+        self.events = RecordingEvents()
         self.seerr = FakeSeerr()
         self.linker = AccountLinker(self.seerr, store)
         self.arr = ArrManager(self)
@@ -261,14 +272,14 @@ async def test_activity_shows_seerr_id_with_discord_hover(client):
     cli, store, _dash = client
     await store.save("999", 7, "alice", "alice@example.com")
     await store.add_tracked_request(
-        request_id=1, discord_id="999", media_type="movie", tmdb_id=603,
+        request_id=1, external_id="999", media_type="movie", tmdb_id=603,
         title="The Matrix", seasons=None,
     )
     await cli.post("/login", data={"password": "secret"})
 
     body = await (await cli.get("/activity")).text()
     assert ">alice<" in body                   # Seerr account name shown, not the raw id
-    assert "Discord ID: 999 · Seerr #7" in body  # ids revealed on hover
+    assert "discord ID: 999 · Seerr #7" in body  # ids revealed on hover
     assert 'class="detailtoggle" data-id="1"' in body  # per-row details control
 
 
@@ -276,7 +287,7 @@ async def test_activity_shows_seerr_id_with_discord_hover(client):
 async def test_activity_detail_fragment(client):
     cli, store, _dash = client
     await store.add_tracked_request(
-        request_id=2, discord_id="999", media_type="movie", tmdb_id=603,
+        request_id=2, external_id="999", media_type="movie", tmdb_id=603,
         title="The Matrix", seasons=None,
     )
     await cli.post("/login", data={"password": "secret"})
@@ -612,7 +623,7 @@ async def test_unlink_action(client):
     await store.save("999", 7, "alice", "a@e.com")
     await cli.post("/login", data={"password": "secret"})
 
-    await cli.post("/links/unlink", data={"discord_id": "999"}, allow_redirects=False)
+    await cli.post("/links/unlink", data={"external_id": "999", "platform": "discord"}, allow_redirects=False)
     assert await store.get("999") is None
 
 
@@ -746,13 +757,13 @@ async def test_per_user_invite_limit_override(client):
     await cli.post("/login", data={"password": "secret"})
 
     resp = await cli.post(
-        "/links/limit", data={"discord_id": "999", "limit": "10"}, allow_redirects=False
+        "/links/limit", data={"external_id": "999", "platform": "discord", "limit": "10"}, allow_redirects=False
     )
     assert resp.status == 302 and resp.headers["Location"].startswith("/links")
     assert (await store.get("999")).invite_limit == 10
 
     # blank clears the override
-    await cli.post("/links/limit", data={"discord_id": "999", "limit": ""})
+    await cli.post("/links/limit", data={"external_id": "999", "platform": "discord", "limit": ""})
     assert (await store.get("999")).invite_limit is None
 
 

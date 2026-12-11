@@ -1,24 +1,42 @@
-"""Persistent Discord<->Seerr account link storage (SQLite via aiosqlite)."""
+"""Persistent account-link + tracking storage (SQLite via aiosqlite).
+
+Identities are platform-scoped: every link and tracked record carries a
+(platform, external_id) pair — 'discord' plus the Discord user id today, with
+'ha' (Home Assistant) and future platforms (WhatsApp, Telegram, …) using the
+same columns. Legacy databases keyed by discord_id alone are migrated in place
+on connect.
+"""
 from __future__ import annotations
 
+import hashlib
 import os
+import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import aiosqlite
 
-_SCHEMA = """
+# The default platform for identities written by the Discord bot.
+PLATFORM_DISCORD = "discord"
+
+_ACCOUNT_LINKS_TABLE = """
 CREATE TABLE IF NOT EXISTS account_links (
-    discord_id     TEXT PRIMARY KEY,
+    platform       TEXT NOT NULL DEFAULT 'discord',
+    external_id    TEXT NOT NULL,
     seerr_user_id  INTEGER NOT NULL,
     plex_username  TEXT,
     email          TEXT,
-    linked_at      TEXT NOT NULL
+    linked_at      TEXT NOT NULL,
+    invite_limit   INTEGER,
+    PRIMARY KEY (platform, external_id)
 );
+"""
 
+_SCHEMA = _ACCOUNT_LINKS_TABLE + """
 CREATE TABLE IF NOT EXISTS tracked_requests (
     request_id          INTEGER PRIMARY KEY,
-    discord_id          TEXT NOT NULL,
+    external_id         TEXT NOT NULL,
+    platform            TEXT NOT NULL DEFAULT 'discord',
     media_type          TEXT NOT NULL,
     tmdb_id             INTEGER,
     title               TEXT,
@@ -39,7 +57,8 @@ CREATE TABLE IF NOT EXISTS app_settings (
 
 CREATE TABLE IF NOT EXISTS tracked_issues (
     issue_id            INTEGER PRIMARY KEY,
-    discord_id          TEXT NOT NULL,
+    external_id         TEXT NOT NULL,
+    platform            TEXT NOT NULL DEFAULT 'discord',
     media_type          TEXT,
     tmdb_id             INTEGER,
     title               TEXT,
@@ -78,9 +97,25 @@ CREATE TABLE IF NOT EXISTS arr_instances (
     is_default  INTEGER NOT NULL DEFAULT 0,
     created_at  TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    id            TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    token_hash    TEXT NOT NULL UNIQUE,
+    created_at    TEXT NOT NULL,
+    last_used_at  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS outbound_webhooks (
+    id          TEXT PRIMARY KEY,
+    url         TEXT NOT NULL,
+    secret      TEXT NOT NULL,               -- HMAC signing key (kept to sign each delivery)
+    created_at  TEXT NOT NULL
+);
 """
 
-# Columns added after the table first shipped; applied idempotently on connect.
+# Columns added after the table first shipped; applied idempotently on connect
+# (after the platform-identity rebuild/renames below).
 _MIGRATIONS = {
     "tracked_issues": {
         "problem_season": "INTEGER",
@@ -91,32 +126,38 @@ _MIGRATIONS = {
         "regrab_by": "TEXT",
         "regrab_at": "TEXT",
     },
-    "account_links": {
-        # Per-user Plex invite cap; NULL means "use the global default".
-        "invite_limit": "INTEGER",
-    },
     "tracked_requests": {
-        # Where the request came from: 'bot' (submitted via Discord) or
-        # 'seerr' (made in the Seerr web UI and adopted by the notifier).
+        # Where the request came from: 'bot' (submitted via Discord),
+        # 'seerr' (made in the Seerr web UI and adopted by the notifier),
+        # or 'api' (submitted through the /api/v1 REST API).
         "source": "TEXT NOT NULL DEFAULT 'bot'",
     },
 }
 
+# Legacy identity columns renamed when identities became platform-scoped, plus
+# the platform column each table gained alongside the rename.
+_IDENTITY_RENAMES = {
+    "tracked_requests": ("discord_id", "external_id"),
+    "tracked_issues": ("discord_id", "external_id"),
+}
+_IDENTITY_PLATFORM_COLUMNS = ("tracked_requests", "tracked_issues")
+
 
 @dataclass(frozen=True)
 class AccountLink:
-    discord_id: str
+    external_id: str
     seerr_user_id: int
     plex_username: str | None
     email: str | None
     linked_at: str
     invite_limit: int | None = None
+    platform: str = PLATFORM_DISCORD
 
 
 @dataclass(frozen=True)
 class TrackedRequest:
     request_id: int
-    discord_id: str
+    external_id: str
     media_type: str
     tmdb_id: int | None
     title: str | None
@@ -127,13 +168,14 @@ class TrackedRequest:
     notified_declined: bool
     created_at: str
     updated_at: str | None
-    source: str = "bot"  # 'bot' or 'seerr' (adopted web-UI request)
+    source: str = "bot"  # 'bot', 'seerr' (adopted web-UI request), or 'api'
+    platform: str = PLATFORM_DISCORD
 
 
 @dataclass(frozen=True)
 class TrackedIssue:
     issue_id: int
-    discord_id: str
+    external_id: str
     media_type: str | None
     tmdb_id: int | None
     title: str | None
@@ -149,6 +191,7 @@ class TrackedIssue:
     regrab_release: str | None = None
     regrab_by: str | None = None
     regrab_at: str | None = None
+    platform: str = PLATFORM_DISCORD
 
 
 @dataclass(frozen=True)
@@ -165,6 +208,24 @@ class InviteRecord:
     inviter_discord_id: str
     invited_email: str
     status: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class ApiKey:
+    """A bearer key for the /api/v1 REST API (only its hash is stored)."""
+    id: str
+    name: str
+    created_at: str
+    last_used_at: str | None = None
+
+
+@dataclass(frozen=True)
+class OutboundWebhook:
+    """A URL that receives signed event payloads (e.g. a Home Assistant webhook)."""
+    id: str
+    url: str
+    secret: str
     created_at: str
 
 
@@ -197,15 +258,57 @@ class LinkStore:
         await self._db.commit()
 
     async def _apply_migrations(self) -> None:
-        """Add columns introduced after a table first shipped (idempotent)."""
+        """Bring a pre-existing database up to the current schema (idempotent)."""
+        await self._migrate_platform_identities()
         for table, columns in _MIGRATIONS.items():
-            async with self._db.execute(f"PRAGMA table_info({table})") as cursor:
-                existing = {row["name"] for row in await cursor.fetchall()}
+            existing = await self._columns(table)
             for name, decl in columns.items():
                 if name not in existing:
                     await self._db.execute(
                         f"ALTER TABLE {table} ADD COLUMN {name} {decl}"
                     )
+
+    async def _columns(self, table: str) -> set[str]:
+        async with self._db.execute(f"PRAGMA table_info({table})") as cursor:
+            return {row["name"] for row in await cursor.fetchall()}
+
+    async def _migrate_platform_identities(self) -> None:
+        """Move a legacy Discord-keyed database to platform-scoped identities.
+
+        account_links needs a rebuild (its primary key changes from discord_id
+        to (platform, external_id)); the tracked tables keep their primary keys,
+        so a column rename plus a new platform column is enough.
+        """
+        links = await self._columns("account_links")
+        if "discord_id" in links:
+            invite_limit = "invite_limit" if "invite_limit" in links else "NULL"
+            await self._db.execute(
+                "ALTER TABLE account_links RENAME TO account_links_legacy"
+            )
+            await self._db.execute(_ACCOUNT_LINKS_TABLE)
+            await self._db.execute(
+                f"""
+                INSERT INTO account_links
+                    (platform, external_id, seerr_user_id, plex_username, email,
+                     linked_at, invite_limit)
+                SELECT '{PLATFORM_DISCORD}', discord_id, seerr_user_id,
+                       plex_username, email, linked_at, {invite_limit}
+                FROM account_links_legacy
+                """
+            )
+            await self._db.execute("DROP TABLE account_links_legacy")
+
+        for table, (old, new) in _IDENTITY_RENAMES.items():
+            if old in await self._columns(table):
+                await self._db.execute(
+                    f"ALTER TABLE {table} RENAME COLUMN {old} TO {new}"
+                )
+        for table in _IDENTITY_PLATFORM_COLUMNS:
+            if "platform" not in await self._columns(table):
+                await self._db.execute(
+                    f"ALTER TABLE {table} ADD COLUMN platform TEXT NOT NULL "
+                    f"DEFAULT '{PLATFORM_DISCORD}'"
+                )
 
     async def close(self) -> None:
         if self._db is not None:
@@ -218,48 +321,75 @@ class LinkStore:
             raise RuntimeError("LinkStore.connect() must be called before use")
         return self._db
 
-    async def get(self, discord_id: str) -> AccountLink | None:
+    async def get(
+        self, external_id: str, platform: str = PLATFORM_DISCORD
+    ) -> AccountLink | None:
         async with self._conn.execute(
-            "SELECT * FROM account_links WHERE discord_id = ?", (discord_id,)
+            "SELECT * FROM account_links WHERE platform = ? AND external_id = ?",
+            (platform, external_id),
         ) as cursor:
             row = await cursor.fetchone()
         return _row_to_link(row) if row else None
 
     async def save(
         self,
-        discord_id: str,
+        external_id: str,
         seerr_user_id: int,
         plex_username: str | None,
         email: str | None,
+        *,
+        platform: str = PLATFORM_DISCORD,
     ) -> AccountLink:
         linked_at = datetime.now(timezone.utc).isoformat()
         await self._conn.execute(
             """
-            INSERT INTO account_links (discord_id, seerr_user_id, plex_username, email, linked_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(discord_id) DO UPDATE SET
+            INSERT INTO account_links
+                (platform, external_id, seerr_user_id, plex_username, email, linked_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(platform, external_id) DO UPDATE SET
                 seerr_user_id = excluded.seerr_user_id,
                 plex_username = excluded.plex_username,
                 email = excluded.email,
                 linked_at = excluded.linked_at
             """,
-            (discord_id, seerr_user_id, plex_username, email, linked_at),
+            (platform, external_id, seerr_user_id, plex_username, email, linked_at),
         )
         await self._conn.commit()
-        return AccountLink(discord_id, seerr_user_id, plex_username, email, linked_at)
+        return AccountLink(
+            external_id, seerr_user_id, plex_username, email, linked_at,
+            platform=platform,
+        )
 
     async def get_by_seerr_user(self, seerr_user_id: int) -> AccountLink | None:
-        """Reverse lookup: find the Discord link for a Seerr user id."""
+        """Reverse lookup: a link for this Seerr user, preferring Discord.
+
+        One person can hold links on several platforms; adoption/DM code wants
+        the Discord one when it exists (that's the platform we can DM).
+        """
         async with self._conn.execute(
-            "SELECT * FROM account_links WHERE seerr_user_id = ? LIMIT 1",
-            (seerr_user_id,),
+            "SELECT * FROM account_links WHERE seerr_user_id = ? "
+            "ORDER BY CASE platform WHEN ? THEN 0 ELSE 1 END, linked_at DESC LIMIT 1",
+            (seerr_user_id, PLATFORM_DISCORD),
         ) as cursor:
             row = await cursor.fetchone()
         return _row_to_link(row) if row else None
 
-    async def remove(self, discord_id: str) -> None:
+    async def find_other_link(
+        self, seerr_user_id: int, external_id: str, platform: str = PLATFORM_DISCORD
+    ) -> AccountLink | None:
+        """A link to `seerr_user_id` held by a *different* identity on the same platform."""
+        async with self._conn.execute(
+            "SELECT * FROM account_links"
+            " WHERE seerr_user_id = ? AND platform = ? AND external_id != ? LIMIT 1",
+            (seerr_user_id, platform, external_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return _row_to_link(row) if row else None
+
+    async def remove(self, external_id: str, platform: str = PLATFORM_DISCORD) -> None:
         await self._conn.execute(
-            "DELETE FROM account_links WHERE discord_id = ?", (discord_id,)
+            "DELETE FROM account_links WHERE platform = ? AND external_id = ?",
+            (platform, external_id),
         )
         await self._conn.commit()
 
@@ -275,17 +405,18 @@ class LinkStore:
     async def add_tracked_request(
         self,
         request_id: int,
-        discord_id: str,
+        external_id: str,
         media_type: str,
         tmdb_id: int | None,
         title: str | None,
         seasons: str | None,
         *,
+        platform: str = PLATFORM_DISCORD,
         source: str = "bot",
         notified_available: bool = False,
         notified_declined: bool = False,
     ) -> None:
-        """Track a request for availability DMs.
+        """Track a request for availability notifications.
 
         The notified flags let the external-request backfill adopt requests
         that are already in a terminal state without triggering a DM for them.
@@ -294,15 +425,16 @@ class LinkStore:
         await self._conn.execute(
             """
             INSERT INTO tracked_requests
-                (request_id, discord_id, media_type, tmdb_id, title, seasons,
+                (request_id, external_id, platform, media_type, tmdb_id, title, seasons,
                  notified_available, notified_declined, created_at, updated_at, source)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(request_id) DO UPDATE SET
-                discord_id = excluded.discord_id,
+                external_id = excluded.external_id,
+                platform = excluded.platform,
                 title = excluded.title,
                 seasons = excluded.seasons
             """,
-            (request_id, discord_id, media_type, tmdb_id, title, seasons,
+            (request_id, external_id, platform, media_type, tmdb_id, title, seasons,
              1 if notified_available else 0, 1 if notified_declined else 0,
              now, now, source),
         )
@@ -334,13 +466,13 @@ class LinkStore:
         return _row_to_tracked(row) if row else None
 
     async def list_tracked_for(
-        self, discord_id: str, limit: int = 25
+        self, external_id: str, limit: int = 25, platform: str = PLATFORM_DISCORD
     ) -> list[TrackedRequest]:
         """A user's own recent requests (newest first) for the /myrequests command."""
         async with self._conn.execute(
-            "SELECT * FROM tracked_requests WHERE discord_id = ? "
+            "SELECT * FROM tracked_requests WHERE platform = ? AND external_id = ? "
             "ORDER BY created_at DESC, request_id DESC LIMIT ?",
-            (discord_id, limit),
+            (platform, external_id, limit),
         ) as cursor:
             rows = await cursor.fetchall()
         return [_row_to_tracked(row) for row in rows]
@@ -404,7 +536,7 @@ class LinkStore:
     async def add_tracked_issue(
         self,
         issue_id: int,
-        discord_id: str,
+        external_id: str,
         media_type: str | None,
         tmdb_id: int | None,
         title: str | None,
@@ -413,16 +545,19 @@ class LinkStore:
         status: int | None,
         problem_season: int | None = None,
         problem_episode: int | None = None,
+        *,
+        platform: str = PLATFORM_DISCORD,
     ) -> None:
         now = datetime.now(timezone.utc).isoformat()
         await self._conn.execute(
             """
             INSERT INTO tracked_issues
-                (issue_id, discord_id, media_type, tmdb_id, title, issue_type,
+                (issue_id, external_id, platform, media_type, tmdb_id, title, issue_type,
                  message, status, problem_season, problem_episode, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(issue_id) DO UPDATE SET
-                discord_id = excluded.discord_id,
+                external_id = excluded.external_id,
+                platform = excluded.platform,
                 title = excluded.title,
                 issue_type = excluded.issue_type,
                 message = excluded.message,
@@ -430,7 +565,7 @@ class LinkStore:
                 problem_season = excluded.problem_season,
                 problem_episode = excluded.problem_episode
             """,
-            (issue_id, discord_id, media_type, tmdb_id, title, issue_type,
+            (issue_id, external_id, platform, media_type, tmdb_id, title, issue_type,
              message, status, problem_season, problem_episode, now, now),
         )
         await self._conn.commit()
@@ -598,11 +733,97 @@ class LinkStore:
             row = await cursor.fetchone()
         return int(row["n"]) if row else 0
 
-    async def set_invite_limit(self, discord_id: str, limit: int | None) -> None:
+    async def set_invite_limit(
+        self, external_id: str, limit: int | None, platform: str = PLATFORM_DISCORD
+    ) -> None:
         """Set (or clear, with None) a per-user invite cap override."""
         await self._conn.execute(
-            "UPDATE account_links SET invite_limit = ? WHERE discord_id = ?",
-            (limit, discord_id),
+            "UPDATE account_links SET invite_limit = ? WHERE platform = ? AND external_id = ?",
+            (limit, platform, external_id),
+        )
+        await self._conn.commit()
+
+    # -- API keys (bearer auth for /api/v1) --------------------------------
+
+    async def create_api_key(self, name: str) -> tuple[ApiKey, str]:
+        """Mint a new API key; returns (record, raw token). The token is shown
+        once and only its SHA-256 hash is stored."""
+        import uuid
+
+        token = "vrk_" + secrets.token_urlsafe(32)
+        key = ApiKey(
+            id=str(uuid.uuid4()),
+            name=name,
+            created_at=datetime.now(timezone.utc).isoformat(),
+        )
+        await self._conn.execute(
+            "INSERT INTO api_keys (id, name, token_hash, created_at) VALUES (?, ?, ?, ?)",
+            (key.id, key.name, _hash_token(token), key.created_at),
+        )
+        await self._conn.commit()
+        return key, token
+
+    async def list_api_keys(self) -> list[ApiKey]:
+        async with self._conn.execute(
+            "SELECT * FROM api_keys ORDER BY created_at DESC"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            ApiKey(row["id"], row["name"], row["created_at"], row["last_used_at"])
+            for row in rows
+        ]
+
+    async def delete_api_key(self, key_id: str) -> None:
+        await self._conn.execute("DELETE FROM api_keys WHERE id = ?", (key_id,))
+        await self._conn.commit()
+
+    async def verify_api_key(self, token: str) -> ApiKey | None:
+        """The key matching this bearer token, or None. Stamps last_used_at."""
+        async with self._conn.execute(
+            "SELECT * FROM api_keys WHERE token_hash = ?", (_hash_token(token),)
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        now = datetime.now(timezone.utc).isoformat()
+        await self._conn.execute(
+            "UPDATE api_keys SET last_used_at = ? WHERE id = ?", (now, row["id"])
+        )
+        await self._conn.commit()
+        return ApiKey(row["id"], row["name"], row["created_at"], now)
+
+    # -- outbound webhooks (event push to HA and friends) ------------------
+
+    async def add_outbound_webhook(self, url: str) -> OutboundWebhook:
+        """Register a webhook; the returned secret signs every delivery to it."""
+        import uuid
+
+        hook = OutboundWebhook(
+            id=str(uuid.uuid4()),
+            url=url,
+            secret=secrets.token_urlsafe(32),
+            created_at=datetime.now(timezone.utc).isoformat(),
+        )
+        await self._conn.execute(
+            "INSERT INTO outbound_webhooks (id, url, secret, created_at) VALUES (?, ?, ?, ?)",
+            (hook.id, hook.url, hook.secret, hook.created_at),
+        )
+        await self._conn.commit()
+        return hook
+
+    async def list_outbound_webhooks(self) -> list[OutboundWebhook]:
+        async with self._conn.execute(
+            "SELECT * FROM outbound_webhooks ORDER BY created_at"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            OutboundWebhook(row["id"], row["url"], row["secret"], row["created_at"])
+            for row in rows
+        ]
+
+    async def remove_outbound_webhook(self, hook_id: str) -> None:
+        await self._conn.execute(
+            "DELETE FROM outbound_webhooks WHERE id = ?", (hook_id,)
         )
         await self._conn.commit()
 
@@ -694,11 +915,16 @@ class LinkStore:
         )
 
 
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
 def _row_to_tracked(row: aiosqlite.Row) -> TrackedRequest:
     keys = row.keys()
     return TrackedRequest(
         request_id=row["request_id"],
-        discord_id=row["discord_id"],
+        external_id=row["external_id"],
+        platform=row["platform"] if "platform" in keys else PLATFORM_DISCORD,
         media_type=row["media_type"],
         tmdb_id=row["tmdb_id"],
         title=row["title"],
@@ -714,9 +940,11 @@ def _row_to_tracked(row: aiosqlite.Row) -> TrackedRequest:
 
 
 def _row_to_tracked_issue(row: aiosqlite.Row) -> TrackedIssue:
+    keys = row.keys()
     return TrackedIssue(
         issue_id=row["issue_id"],
-        discord_id=row["discord_id"],
+        external_id=row["external_id"],
+        platform=row["platform"] if "platform" in keys else PLATFORM_DISCORD,
         media_type=row["media_type"],
         tmdb_id=row["tmdb_id"],
         title=row["title"],
@@ -761,7 +989,8 @@ def _row_to_arr(row: aiosqlite.Row) -> ArrInstance:
 def _row_to_link(row: aiosqlite.Row) -> AccountLink:
     keys = row.keys()
     return AccountLink(
-        discord_id=row["discord_id"],
+        external_id=row["external_id"],
+        platform=row["platform"] if "platform" in keys else PLATFORM_DISCORD,
         seerr_user_id=row["seerr_user_id"],
         plex_username=row["plex_username"],
         email=row["email"],

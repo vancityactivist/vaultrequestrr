@@ -27,7 +27,8 @@ from .seerr import (
     SeerrError,
     format_quota_line,
 )
-from .store import TrackedIssue, TrackedRequest
+from .events import tracked_request_data
+from .store import PLATFORM_DISCORD, TrackedIssue, TrackedRequest
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +139,17 @@ class NotificationService:
         """Announce a request awaiting approval: DM each admin and post to the channel."""
         from .approvals import build_approval_embeds, build_approval_view
 
+        await self.bot.events.dispatch(
+            "approval_needed",
+            {
+                "request_id": request_id,
+                "media_type": media_type,
+                "tmdb_id": tmdb_id,
+                "title": title,
+                "seasons": seasons,
+                "requester_label": requester_label,
+            },
+        )
         embeds = await build_approval_embeds(
             self.bot,
             media_type=media_type,
@@ -169,6 +181,20 @@ class NotificationService:
         """Announce a freshly reported issue: DM each admin and post to the channel."""
         from .issue_actions import build_issue_embeds, build_issue_view
 
+        await self.bot.events.dispatch(
+            "issue_filed",
+            {
+                "issue_id": issue_id,
+                "media_type": media_type,
+                "tmdb_id": tmdb_id,
+                "title": title,
+                "issue_type": issue_type,
+                "reporter_label": reporter_label,
+                "season": season,
+                "episode": episode,
+                "message": message,
+            },
+        )
         embeds = await build_issue_embeds(
             self.bot,
             media_type=media_type,
@@ -278,16 +304,17 @@ class NotificationService:
             title = await self.bot.seerr.get_title(info.media_type, info.tmdb_id)
         await self.bot.store.add_tracked_request(
             request_id,
-            link.discord_id,
+            link.external_id,
             info.media_type,
             info.tmdb_id,
             title,
             seasons,
+            platform=link.platform,
             source="seerr",
         )
         logger.info(
-            "Adopted external request %s (%s) for Discord user %s",
-            request_id, title or info.tmdb_id, link.discord_id,
+            "Adopted external request %s (%s) for %s user %s",
+            request_id, title or info.tmdb_id, link.platform, link.external_id,
         )
         return await self.bot.store.get_tracked(request_id)
 
@@ -358,18 +385,19 @@ class NotificationService:
         already_declined = backfill and req.request_status == REQUEST_DECLINED
         await store.add_tracked_request(
             req.id,
-            link.discord_id,
+            link.external_id,
             req.media_type,
             req.tmdb_id,
             title,
             seasons,
+            platform=link.platform,
             source="seerr",
             notified_available=already_available,
             notified_declined=already_declined,
         )
         logger.info(
-            "Adopted external request %s (%s) for Discord user %s%s",
-            req.id, title or req.tmdb_id, link.discord_id,
+            "Adopted external request %s (%s) for %s user %s%s",
+            req.id, title or req.tmdb_id, link.platform, link.external_id,
             " [backfill]" if backfill else "",
         )
 
@@ -433,10 +461,16 @@ class NotificationService:
                 logger.debug("Could not refresh request %s: %s", tracked.request_id, exc)
             return
 
-        # Declined takes priority over availability.
+        # Declined takes priority over availability. The webhook event fires on
+        # the same first-transition guard as the DM, but isn't gated by the DM
+        # runtime toggles — subscribers decide what to do with it.
         if info.request_status == REQUEST_DECLINED:
-            if runtime.notify_on_declined and not tracked.notified_declined:
-                await self._dm(tracked, available=False)
+            if not tracked.notified_declined:
+                await self.bot.events.dispatch(
+                    "request_declined", tracked_request_data(tracked)
+                )
+                if runtime.notify_on_declined:
+                    await self._dm(tracked, available=False)
             await self.bot.store.mark_tracked(
                 tracked.request_id,
                 request_status=info.request_status,
@@ -445,8 +479,12 @@ class NotificationService:
             return
 
         if _request_available(tracked, info):
-            if runtime.notify_on_available and not tracked.notified_available:
-                await self._dm(tracked, available=True)
+            if not tracked.notified_available:
+                await self.bot.events.dispatch(
+                    "request_available", tracked_request_data(tracked)
+                )
+                if runtime.notify_on_available:
+                    await self._dm(tracked, available=True)
             await self.bot.store.mark_tracked(
                 tracked.request_id,
                 media_status=info.media_status,
@@ -487,8 +525,23 @@ class NotificationService:
                 await self.bot.store.mark_issue(tracked.issue_id, status=status)
             return
 
-        if self.bot.runtime.notify_on_issue_resolved and not tracked.notified_resolved:
-            await self._dm_issue_resolved(tracked)
+        if not tracked.notified_resolved:
+            await self.bot.events.dispatch(
+                "issue_resolved",
+                {
+                    "issue_id": tracked.issue_id,
+                    "media_type": tracked.media_type,
+                    "tmdb_id": tracked.tmdb_id,
+                    "title": tracked.title,
+                    "issue_type": tracked.issue_type,
+                    "reporter": {
+                        "platform": tracked.platform,
+                        "external_id": tracked.external_id,
+                    },
+                },
+            )
+            if self.bot.runtime.notify_on_issue_resolved:
+                await self._dm_issue_resolved(tracked)
         await self.bot.store.mark_issue(
             tracked.issue_id, status=ISSUE_RESOLVED, notified_resolved=True
         )
@@ -597,10 +650,12 @@ class NotificationService:
         await self._record_issue_messages(tracked.issue_id, sent)
 
     async def _dm_issue_resolved(self, tracked: TrackedIssue) -> None:
+        if tracked.platform != PLATFORM_DISCORD:
+            return  # non-Discord reporters are notified via their own platform
         try:
-            user = await self.bot.fetch_user(int(tracked.discord_id))
+            user = await self.bot.fetch_user(int(tracked.external_id))
         except (discord.NotFound, discord.HTTPException, ValueError) as exc:
-            logger.warning("Could not resolve Discord user %s: %s", tracked.discord_id, exc)
+            logger.warning("Could not resolve Discord user %s: %s", tracked.external_id, exc)
             return
 
         title = tracked.title or "your reported title"
@@ -635,15 +690,17 @@ class NotificationService:
         try:
             await user.send(embeds=embeds)
         except discord.Forbidden:
-            logger.info("User %s has DMs disabled; skipping notification", tracked.discord_id)
+            logger.info("User %s has DMs disabled; skipping notification", tracked.external_id)
         except discord.HTTPException as exc:
-            logger.warning("Failed to DM user %s: %s", tracked.discord_id, exc)
+            logger.warning("Failed to DM user %s: %s", tracked.external_id, exc)
 
     async def _dm(self, tracked: TrackedRequest, *, available: bool) -> None:
+        if tracked.platform != PLATFORM_DISCORD:
+            return  # non-Discord requesters are notified via their own platform
         try:
-            user = await self.bot.fetch_user(int(tracked.discord_id))
+            user = await self.bot.fetch_user(int(tracked.external_id))
         except (discord.NotFound, discord.HTTPException, ValueError) as exc:
-            logger.warning("Could not resolve Discord user %s: %s", tracked.discord_id, exc)
+            logger.warning("Could not resolve Discord user %s: %s", tracked.external_id, exc)
             return
 
         title = tracked.title or "Your request"
@@ -695,21 +752,21 @@ class NotificationService:
         try:
             await user.send(embeds=embeds)
         except discord.Forbidden:
-            logger.info("User %s has DMs disabled; skipping notification", tracked.discord_id)
+            logger.info("User %s has DMs disabled; skipping notification", tracked.external_id)
         except discord.HTTPException as exc:
-            logger.warning("Failed to DM user %s: %s", tracked.discord_id, exc)
+            logger.warning("Failed to DM user %s: %s", tracked.external_id, exc)
 
     async def _add_quota_field(
         self, embed: discord.Embed, tracked: TrackedRequest
     ) -> None:
         """Append a remaining-quota reminder for the tracked media type, if we can."""
         try:
-            link = await self.bot.store.get(tracked.discord_id)
+            link = await self.bot.store.get(tracked.external_id, tracked.platform)
             if link is None:
                 return
             quota = await self.bot.seerr.get_quota(link.seerr_user_id)
         except SeerrError as exc:
-            logger.debug("Could not load quota for DM to %s: %s", tracked.discord_id, exc)
+            logger.debug("Could not load quota for DM to %s: %s", tracked.external_id, exc)
             return
 
         status = quota.tv if tracked.media_type == "tv" else quota.movie

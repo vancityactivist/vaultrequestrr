@@ -178,7 +178,7 @@ def test_season_view_allows_all_by_default():
 
 def _tracked(**kw):
     base = dict(
-        request_id=1, discord_id="42", media_type="movie", tmdb_id=1, title="M",
+        request_id=1, external_id="42", media_type="movie", tmdb_id=1, title="M",
         seasons=None, request_status=None, media_status=None,
         notified_available=False, notified_declined=False,
         created_at="2026-06-18T00:00:00Z", updated_at=None,

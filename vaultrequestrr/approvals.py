@@ -11,8 +11,9 @@ import re
 
 import discord
 
+from .events import dispatch_request_decision
 from .seerr import REQUEST_APPROVED, REQUEST_DECLINED, SeerrError
-from .store import TrackedRequest
+from .store import PLATFORM_DISCORD, TrackedRequest
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +104,8 @@ async def act_on(
     except Exception:  # noqa: BLE001 - never fail the action on a bookkeeping error
         logger.debug("Could not update tracked request %s", request_id, exc_info=True)
 
+    await dispatch_request_decision(bot, request_id, approved=approve)
+
     emoji = "✅" if approve else "❌"
     note = f"{emoji} {'Approved' if approve else 'Declined'} by {interaction.user.mention}"
     try:
@@ -117,19 +120,21 @@ async def act_on(
     # Tell the requester the outcome (best-effort; only for bot-made requests).
     tracked = await bot.store.get_tracked(request_id)
     if tracked is not None:
-        await _dm_requester_decision(bot, tracked, approved=approve)
+        await dm_requester_decision(bot, tracked, approved=approve)
 
 
-async def _dm_requester_decision(
+async def dm_requester_decision(
     bot,  # type: ignore[no-untyped-def]
     tracked: TrackedRequest,
     *,
     approved: bool,
 ) -> None:
+    if tracked.platform != PLATFORM_DISCORD:
+        return  # non-Discord requesters are notified via their own platform
     try:
-        user = await bot.fetch_user(int(tracked.discord_id))
+        user = await bot.fetch_user(int(tracked.external_id))
     except (discord.NotFound, discord.HTTPException, ValueError) as exc:
-        logger.warning("Could not resolve requester %s: %s", tracked.discord_id, exc)
+        logger.warning("Could not resolve requester %s: %s", tracked.external_id, exc)
         return
 
     title = tracked.title or "Your request"
@@ -146,9 +151,9 @@ async def _dm_requester_decision(
     try:
         await user.send(embed=embed)
     except discord.Forbidden:
-        logger.info("Requester %s has DMs disabled; skipping", tracked.discord_id)
+        logger.info("Requester %s has DMs disabled; skipping", tracked.external_id)
     except discord.HTTPException as exc:
-        logger.warning("Failed to DM requester %s: %s", tracked.discord_id, exc)
+        logger.warning("Failed to DM requester %s: %s", tracked.external_id, exc)
 
 
 class ApproveButton(

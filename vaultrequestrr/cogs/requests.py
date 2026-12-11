@@ -1,10 +1,12 @@
 """Slash commands and interactive flow for requesting media via Seerr.
 
 Flow:
-  /movie or /tv  ->  search Seerr  ->  pick a result
-                 ->  (TV) pick season(s)
-                 ->  Request button  ->  link gate (first time only)
-                 ->  submit request attributed to the user's Seerr id
+  /movie, /tv or /anime  ->  link gate (first time only: Sign in with Plex)
+                         ->  search Seerr  ->  pick a result
+                         ->  (TV) pick season(s)
+                         ->  Request button (re-checks the link, in case
+                             linking was required mid-session)
+                         ->  submit request attributed to the user's Seerr id
 """
 from __future__ import annotations
 
@@ -16,7 +18,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from ..approvals import build_approval_embeds, build_approval_view
-from ..linking import LinkStatus
+from ..link_ui import prompt_plex_link
 from ..seerr import (
     REQUEST_DECLINED,
     REQUEST_PENDING,
@@ -195,10 +197,11 @@ class RequestCog(commands.Cog):
         if self.bot.runtime.require_linking:
             link = await self.bot.linker.get_link(str(interaction.user.id))
             if link is None:
-                # First interaction ever: link, then the modal continues the search.
-                await interaction.response.send_modal(
-                    PlexLinkModal(self, continue_search=(media_type, title, anime))
-                )
+                # First interaction ever: sign in with Plex, then continue the search.
+                async def _continue(i: discord.Interaction, _user) -> None:  # type: ignore[no-untyped-def]
+                    await self._run_search(i, media_type, title, anime=anime)
+
+                await prompt_plex_link(self.bot, interaction, _continue)
                 return
         await self._run_search(interaction, media_type, title, anime=anime)
 
@@ -208,14 +211,18 @@ class RequestCog(commands.Cog):
     ) -> None:
         """Search Seerr and show the result picker. Assumes the link gate passed."""
         if anime and await self.bot.anime_routing("tv") is None and await self.bot.anime_routing("movie") is None:
-            await interaction.response.send_message(
+            message = (
                 "🚧 Anime requests aren't set up yet. An admin can configure the anime "
-                "Sonarr/Radarr instance on the dashboard's Settings page.",
-                ephemeral=True,
+                "Sonarr/Radarr instance on the dashboard's Settings page."
             )
+            if interaction.response.is_done():  # resumed after Plex sign-in
+                await interaction.followup.send(message, ephemeral=True)
+            else:
+                await interaction.response.send_message(message, ephemeral=True)
             return
 
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             if anime:
                 # Anime can be a series or a film — search both and route per pick.
@@ -266,9 +273,10 @@ class RequestCog(commands.Cog):
             if link is None:
                 # Fallback gate: normally the user is linked at search time, but
                 # this still covers require_linking being toggled on mid-session.
-                await interaction.response.send_modal(
-                    PlexLinkModal(self, continue_request=(media_type, result, seasons, anime))
-                )
+                async def _continue(i: discord.Interaction, user) -> None:  # type: ignore[no-untyped-def]
+                    await self._submit(i, media_type, result, seasons, user.id, anime=anime)
+
+                await prompt_plex_link(self.bot, interaction, _continue)
                 return
             user_id = link.seerr_user_id
         else:
@@ -339,7 +347,7 @@ class RequestCog(commands.Cog):
         if request_id is not None:
             await self.bot.store.add_tracked_request(
                 request_id=int(request_id),
-                discord_id=str(interaction.user.id),
+                external_id=str(interaction.user.id),
                 media_type=media_type,
                 tmdb_id=result.tmdb_id,
                 title=result.title,
@@ -639,60 +647,6 @@ class ConfirmView(discord.ui.View):
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
         await interaction.response.edit_message(content="Cancelled.", embed=None, view=None)
-
-
-class PlexLinkModal(discord.ui.Modal, title="Link your Plex account"):
-    identity = discord.ui.TextInput(
-        label="Plex username or email",
-        placeholder="e.g. yourname or you@example.com",
-        required=True,
-        max_length=200,
-    )
-
-    def __init__(
-        self,
-        cog: RequestCog,
-        *,
-        continue_search: tuple[str, str, bool] | None = None,
-        continue_request: tuple[str, SearchResult, list[int] | str | None, bool] | None = None,
-    ) -> None:
-        super().__init__()
-        self._cog = cog
-        # Exactly one continuation is set: resume the search, or submit the request.
-        self._continue_search = continue_search
-        self._continue_request = continue_request
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        discord_id = str(interaction.user.id)
-        result = await self._cog.bot.linker.link(discord_id, str(self.identity.value))
-
-        if result.status is LinkStatus.LINKED:
-            if self._continue_search is not None:
-                media_type, title, anime = self._continue_search
-                await self._cog._run_search(interaction, media_type, title, anime=anime)
-            else:
-                media_type, search_result, seasons, anime = self._continue_request
-                # Deferred *update* so _submit can edit the picker message in place.
-                await interaction.response.defer()
-                await self._cog._submit(
-                    interaction, media_type, search_result, seasons, result.user.id,
-                    anime=anime,
-                )
-            return
-
-        if result.status is LinkStatus.NOT_FOUND:
-            seerr_url = self._cog.bot.config.seerr_url
-            await interaction.response.send_message(
-                "❌ No matching Seerr account was found for that Plex username/email.\n"
-                f"Please log into Seerr once at {seerr_url} (so you get imported from Plex), "
-                "then run the request again.",
-                ephemeral=True,
-            )
-        else:  # ERROR
-            await interaction.response.send_message(
-                f"⚠️ Couldn't reach Seerr to link your account: {result.message}",
-                ephemeral=True,
-            )
 
 
 # ---------------------------------------------------------------------------

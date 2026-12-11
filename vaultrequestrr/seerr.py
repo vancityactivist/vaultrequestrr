@@ -95,6 +95,7 @@ class SeerrUser:
     username: str | None
     plex_username: str | None
     email: str | None
+    plex_id: int | None = None
 
     def matches(self, identity: str) -> bool:
         needle = identity.strip().lower()
@@ -521,6 +522,34 @@ class SeerrClient:
                 return user
         return None
 
+    async def find_user_by_plex_account(
+        self, plex_id: int, email: str | None, plex_username: str | None
+    ) -> SeerrUser | None:
+        """Resolve a *verified* plex.tv account to a Seerr user.
+
+        Matches on the Plex account id first (Seerr stores it for every
+        Plex-imported user), then the account's email, then its Plex username.
+        Display names are never used: anyone can pick one.
+        """
+        users = await self.list_users()
+        by_id = [u for u in users if u.plex_id is not None and u.plex_id == plex_id]
+        if by_id:
+            return by_id[0]
+        if email:
+            needle = email.strip().lower()
+            by_email = [u for u in users if u.email and u.email.strip().lower() == needle]
+            if by_email:
+                return by_email[0]
+        if plex_username:
+            needle = plex_username.strip().lower()
+            by_plex = [
+                u for u in users
+                if u.plex_username and u.plex_username.strip().lower() == needle
+            ]
+            if by_plex:
+                return by_plex[0]
+        return None
+
     # -- notification settings (Discord-ID write-back) ---------------------
 
     async def get_notification_settings(self, user_id: int) -> dict[str, Any]:
@@ -727,6 +756,16 @@ class SeerrClient:
 
     # -- arr (Radarr/Sonarr) integration -----------------------------------
 
+    async def get_media_id(self, media_type: MediaType, tmdb_id: int) -> int | None:
+        """The internal Seerr media DB id (mediaInfo.id) for an in-library title.
+
+        None when Seerr doesn't track the title yet — issues can only be filed
+        against in-library media.
+        """
+        endpoint = "tv" if media_type == "tv" else "movie"
+        data = await self._get(f"{endpoint}/{tmdb_id}")
+        return (data.get("mediaInfo") or {}).get("id")
+
     async def get_media_service(
         self, media_type: MediaType, tmdb_id: int
     ) -> tuple[int | None, int | None]:
@@ -863,7 +902,15 @@ def _to_user(raw: dict[str, Any]) -> SeerrUser:
         username=raw.get("username"),
         plex_username=raw.get("plexUsername"),
         email=raw.get("email"),
+        plex_id=_opt_int(raw.get("plexId")),
     )
+
+
+def _opt_int(value: Any) -> int | None:
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _error_message(response: httpx.Response) -> str:

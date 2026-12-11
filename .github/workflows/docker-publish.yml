@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  # Weekly rebuild so the image picks up base-image (Debian/Python) security
+  # fixes even when no code changes. Mondays 10:17 UTC.
+  schedule:
+    - cron: "17 10 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -48,6 +52,7 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          pull: true  # always fetch the newest python:3.12-slim base
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

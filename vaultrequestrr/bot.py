@@ -9,6 +9,7 @@ from discord.ext import commands
 
 from .arr import ArrManager
 from .config import Config
+from .events import EventDispatcher
 from .linking import AccountLinker
 from .notifications import NotificationService
 from .plex import PlexClient
@@ -29,8 +30,11 @@ class VaultRequestrr(commands.Bot):
         self._seerr_url = config.seerr_url
         self.seerr = SeerrClient(config.seerr_url, config.seerr_api_key)
         self.store = LinkStore(config.database_path)
-        self.linker = AccountLinker(self.seerr, self.store)
+        self.linker = AccountLinker(
+            self.seerr, self.store, plex_client_id=self.plex_client_id
+        )
         self.arr = ArrManager(self)
+        self.events = EventDispatcher(self)
         self.notifications = NotificationService(self)
         self.web = WebDashboard(self)
         self.plex: PlexClient | None = None
@@ -157,7 +161,9 @@ class VaultRequestrr(commands.Bot):
         old = self.seerr
         self._seerr_url = url
         self.seerr = SeerrClient(url, api_key)
-        self.linker = AccountLinker(self.seerr, self.store)
+        self.linker = AccountLinker(
+            self.seerr, self.store, plex_client_id=self.plex_client_id
+        )
         try:
             await old.aclose()
         except Exception:  # noqa: BLE001 - best effort closing the old client

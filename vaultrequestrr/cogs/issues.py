@@ -23,7 +23,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from ..linking import LinkStatus
+from ..link_ui import prompt_plex_link
 from ..seerr import (
     ISSUE_OPEN,
     ISSUE_TYPE_LABELS,
@@ -160,7 +160,7 @@ class IssueCog(commands.Cog):
         if issue_id is not None:
             await self.bot.store.add_tracked_issue(
                 issue_id=int(issue_id),
-                discord_id=discord_id,
+                external_id=discord_id,
                 media_type=result.media_type,
                 tmdb_id=result.tmdb_id,
                 title=result.title,
@@ -247,7 +247,17 @@ class IssueResultSelect(discord.ui.Select):
         link = await self._cog.bot.linker.get_link(str(interaction.user.id))
 
         if link is None and self._cog.bot.runtime.require_linking:
-            await interaction.response.send_modal(IssueLinkModal(self._cog, result))
+            cog = self._cog
+
+            async def _continue(i: discord.Interaction, user) -> None:  # type: ignore[no-untyped-def]
+                who = user.plex_username or user.email or f"user #{user.id}"
+                await i.edit_original_response(
+                    content="What kind of problem is it?",
+                    embed=_media_embed(result),
+                    view=IssueTypeView(cog, result, who),
+                )
+
+            await prompt_plex_link(cog.bot, interaction, _continue)
             return
 
         reporter = _reporter_name(interaction, link)
@@ -255,48 +265,6 @@ class IssueResultSelect(discord.ui.Select):
         await interaction.response.edit_message(
             content="What kind of problem is it?", embed=_media_embed(result), view=view
         )
-
-
-class IssueLinkModal(discord.ui.Modal, title="Link your Plex account"):
-    identity = discord.ui.TextInput(
-        label="Plex username or email",
-        placeholder="e.g. yourname or you@example.com",
-        required=True,
-        max_length=200,
-    )
-
-    def __init__(self, cog: IssueCog, result: SearchResult) -> None:
-        super().__init__()
-        self._cog = cog
-        self._result = result
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        # Deferred *update* so we can edit the original picker message in place.
-        await interaction.response.defer()
-        discord_id = str(interaction.user.id)
-        result = await self._cog.bot.linker.link(discord_id, str(self.identity.value))
-
-        if result.status is LinkStatus.LINKED:
-            who = result.user.plex_username or result.user.email or f"user #{result.user.id}"
-            view = IssueTypeView(self._cog, self._result, who)
-            await interaction.edit_original_response(
-                content="What kind of problem is it?",
-                embed=_media_embed(self._result),
-                view=view,
-            )
-        elif result.status is LinkStatus.NOT_FOUND:
-            seerr_url = self._cog.bot.config.seerr_url
-            await interaction.followup.send(
-                "❌ No matching Seerr account was found for that Plex username/email.\n"
-                f"Please log into Seerr once at {seerr_url} (so you get imported from Plex), "
-                "then run the command again.",
-                ephemeral=True,
-            )
-        else:  # ERROR
-            await interaction.followup.send(
-                f"⚠️ Couldn't reach Seerr to link your account: {result.message}",
-                ephemeral=True,
-            )
 
 
 class IssueTypeView(discord.ui.View):

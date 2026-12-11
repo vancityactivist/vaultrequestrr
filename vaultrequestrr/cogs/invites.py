@@ -19,7 +19,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from ..linking import LinkStatus
+from ..link_ui import prompt_plex_link
 from ..plex import PlexError
 from .requests import INTERACTION_TIMEOUT
 
@@ -83,8 +83,13 @@ class InviteCog(commands.Cog):
         discord_id = str(interaction.user.id)
         link = await self.bot.linker.get_link(discord_id)
         if link is None:
-            # Only linked users may invite. Link first, then offer to continue.
-            await interaction.response.send_modal(InviteLinkModal(self))
+            # Only linked users may invite. Sign in with Plex, then offer to continue.
+            async def _continue(i: discord.Interaction, _user) -> None:  # type: ignore[no-untyped-def]
+                await i.edit_original_response(
+                    content="✅ Linked! Now invite your friend:", view=InvitePromptView(self)
+                )
+
+            await prompt_plex_link(self.bot, interaction, _continue)
             return
 
         limit = await self._effective_limit(discord_id, link)
@@ -162,44 +167,6 @@ class InviteEmailModal(discord.ui.Modal, title="Invite a friend to Plex"):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self._cog.send_invite(interaction, value)
-
-
-class InviteLinkModal(discord.ui.Modal, title="Link your Plex account"):
-    identity = discord.ui.TextInput(
-        label="Plex username or email",
-        placeholder="e.g. yourname or you@example.com",
-        required=True,
-        max_length=200,
-    )
-
-    def __init__(self, cog: InviteCog) -> None:
-        super().__init__()
-        self._cog = cog
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        discord_id = str(interaction.user.id)
-        result = await self._cog.bot.linker.link(discord_id, str(self.identity.value))
-
-        if result.status is LinkStatus.LINKED:
-            # Can't open a modal from a modal submit, so offer a button to continue.
-            await interaction.response.send_message(
-                "✅ Linked! Now invite your friend:",
-                view=InvitePromptView(self._cog),
-                ephemeral=True,
-            )
-        elif result.status is LinkStatus.NOT_FOUND:
-            seerr_url = self._cog.bot.seerr_url
-            await interaction.response.send_message(
-                "❌ No matching Seerr account was found for that Plex username/email.\n"
-                f"Please log into Seerr once at {seerr_url} (so you get imported from Plex), "
-                "then run `/invite` again.",
-                ephemeral=True,
-            )
-        else:  # ERROR
-            await interaction.response.send_message(
-                f"⚠️ Couldn't reach Seerr to link your account: {result.message}",
-                ephemeral=True,
-            )
 
 
 class InvitePromptView(discord.ui.View):
