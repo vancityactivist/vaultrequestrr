@@ -1,10 +1,12 @@
 """Slash commands and interactive flow for requesting media via Seerr.
 
 Flow:
-  /movie or /tv  ->  search Seerr  ->  pick a result
-                 ->  (TV) pick season(s)
-                 ->  Request button  ->  link gate (first time only)
-                 ->  submit request attributed to the user's Seerr id
+  /movie, /tv or /anime  ->  link gate (first time only: Sign in with Plex)
+                         ->  search Seerr  ->  pick a result
+                         ->  (TV) pick season(s)
+                         ->  Request button (re-checks the link, in case
+                             linking was required mid-session)
+                         ->  submit request attributed to the user's Seerr id
 """
 from __future__ import annotations
 
