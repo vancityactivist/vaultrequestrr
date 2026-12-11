@@ -3,7 +3,7 @@
 [![CI](https://github.com/vancityactivist/vaultrequestrr/actions/workflows/ci.yml/badge.svg)](https://github.com/vancityactivist/vaultrequestrr/actions/workflows/ci.yml)
 [![Docker](https://github.com/vancityactivist/vaultrequestrr/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/vancityactivist/vaultrequestrr/actions/workflows/docker-publish.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Python 3.12](https://img.shields.io/badge/python-3.12-blue?logo=python&logoColor=white)](Dockerfile)
+[![Python 3.13](https://img.shields.io/badge/python-3.13-blue?logo=python&logoColor=white)](Dockerfile)
 [![GHCR](https://img.shields.io/badge/GHCR-vaultrequestrr-2496ED?logo=docker&logoColor=white)](https://github.com/vancityactivist/vaultrequestrr/pkgs/container/vaultrequestrr)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-vancityactivist-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/vancityactivist)
 
@@ -109,7 +109,7 @@ pytest
 
 Runtime dependencies are declared as ranges in `requirements.in` and locked, with
 hashes, in `requirements.txt` (what the Docker image installs). After changing
-`requirements.in`, regenerate the lock with Python 3.12:
+`requirements.in`, regenerate the lock with Python 3.13 (the version in `.python-version` and the Docker image):
 
 ```bash
 pip-compile --generate-hashes --strip-extras --output-file=requirements.txt requirements.in

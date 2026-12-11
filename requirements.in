@@ -1,5 +1,6 @@
 # Direct dependencies (ranges). The Docker image installs the hash-locked
-# requirements.txt generated from this file:
+# requirements.txt generated from this file (run with the Python version in
+# .python-version, currently 3.13, which matches the Docker image):
 #   pip-compile --generate-hashes --strip-extras --output-file=requirements.txt requirements.in
 # Minimums are the first releases with no known vulnerabilities (Dec 2026).
 discord.py>=2.7.1,<3
