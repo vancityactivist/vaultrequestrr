@@ -1,0 +1,9 @@
+# Direct dependencies (ranges). The Docker image installs the hash-locked
+# requirements.txt generated from this file:
+#   pip-compile --generate-hashes --strip-extras --output-file=requirements.txt requirements.in
+# Minimums are the first releases with no known vulnerabilities (Dec 2026).
+discord.py>=2.7.1,<3
+httpx>=0.29,<1
+aiosqlite>=0.22.1,<1
+python-dotenv>=1.2.4,<2
+aiohttp>=3.14.5,<4
