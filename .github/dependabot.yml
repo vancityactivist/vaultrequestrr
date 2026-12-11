@@ -22,3 +22,10 @@ updates:
     schedule:
       interval: weekly
     target-branch: dev
+    # Moving to a new Python version (e.g. 3.13 -> 3.14) also means
+    # regenerating requirements.txt and updating .python-version and CI, so
+    # it's done by hand. Patch releases of the same Python version still
+    # arrive through the weekly image rebuild.
+    ignore:
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
