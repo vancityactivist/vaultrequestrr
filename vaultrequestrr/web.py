@@ -998,7 +998,7 @@ class WebDashboard:
         identity = str(data.get("plex_identity", "")).strip()
         if not (discord_id and identity):
             raise web.HTTPFound("/links?msg=" + _q("Missing fields."))
-        result = await self.bot.linker.link(discord_id, identity)
+        result = await self.bot.linker.link_by_identity(discord_id, identity)
         if result.status is LinkStatus.LINKED:
             who = result.user.plex_username or result.user.email or result.user.id
             raise web.HTTPFound("/links?msg=" + _q(f"Remapped to {who}."))

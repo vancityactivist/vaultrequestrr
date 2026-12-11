@@ -43,6 +43,15 @@ class PlexLibrary:
 
 
 @dataclass(frozen=True)
+class PlexAccount:
+    """The plex.tv account a user proved they own by signing in."""
+
+    id: int
+    username: str | None
+    email: str | None
+
+
+@dataclass(frozen=True)
 class PlexServer:
     name: str
     machine_id: str
@@ -99,6 +108,28 @@ class PlexAuth:
         if not resp.is_success:
             raise PlexError(_error(resp))
         return resp.json().get("authToken") or None
+
+    async def get_account(self, token: str, client_id: str) -> PlexAccount:
+        """Return the plex.tv account that owns `token`."""
+        try:
+            resp = await self._client.get(
+                f"{PLEX_TV_V2}/user",
+                headers=_headers(client_id, token),
+            )
+        except httpx.HTTPError as exc:
+            raise PlexError(f"Could not reach Plex: {exc}") from exc
+        if not resp.is_success:
+            raise PlexError(_error(resp))
+        data = resp.json() or {}
+        try:
+            account_id = int(data["id"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise PlexError("Unexpected Plex account response") from exc
+        return PlexAccount(
+            id=account_id,
+            username=(data.get("username") or data.get("title") or None),
+            email=(data.get("email") or None),
+        )
 
     async def list_servers(self, token: str, client_id: str) -> list[PlexServer]:
         """List the owner's Plex Media Servers (owned resources only)."""
