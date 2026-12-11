@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 LABEL org.opencontainers.image.source="https://github.com/vancityactivist/vaultrequestrr" \
       org.opencontainers.image.description="Discord bot that requests media via Seerr with self-service Plex account linking" \
