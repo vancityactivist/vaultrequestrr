@@ -9,19 +9,19 @@ updates:
     groups:
       python:
         patterns: ["*"]
-    target-branch: dev
+    target-branch: main
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
-    target-branch: dev
+    target-branch: main
 
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
-    target-branch: dev
+    target-branch: main
     # Moving to a new Python version (e.g. 3.13 -> 3.14) also means
     # regenerating requirements.txt and updating .python-version and CI, so
     # it's done by hand. Patch releases of the same Python version still
