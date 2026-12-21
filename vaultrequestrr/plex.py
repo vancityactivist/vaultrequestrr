@@ -233,8 +233,14 @@ class PlexClient:
 
         if resp.is_success:
             return
-        if resp.status_code == 422:
-            raise PlexError("That account is already shared with — they may already have access.")
+        # plex.tv answers a duplicate share with 422 or, more recently, a 400 whose
+        # XML body says "You're already sharing this server with <email>".
+        if resp.status_code == 422 or "already sharing" in (resp.text or "").lower():
+            raise PlexError(
+                f"**{invited_email}** has already been invited to this Plex server — "
+                "they should check their email (and spam) for the invite from Plex. "
+                "This didn't use one of your invites."
+            )
         if resp.status_code == 401:
             raise PlexError("Plex rejected the owner token — reconnect Plex in Settings.")
         raise PlexError(_error(resp))
@@ -275,5 +281,14 @@ def _error(response: httpx.Response) -> str:
             if isinstance(errors, list) and errors:
                 detail = str(errors[0].get("message") or "")
     except ValueError:
-        detail = (response.text or "").strip()[:200]
+        text = (response.text or "").strip()
+        detail = text[:200]
+        # plex.tv often answers in XML: <Response code="400" status="..."/>.
+        if text.startswith("<"):
+            try:
+                root = ElementTree.fromstring(text)
+                detail = root.get("status") or root.get("message") or root.text or ""
+                detail = detail.strip()[:200]
+            except ElementTree.ParseError:
+                pass
     return f"Plex API error {response.status_code}" + (f": {detail}" if detail else "")
