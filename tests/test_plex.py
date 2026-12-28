@@ -180,6 +180,40 @@ async def test_share_empty_sections_shares_all():
 
 
 @pytest.mark.asyncio
+async def test_share_already_sharing_400_xml_maps_to_friendly_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            text=(
+                '<?xml version="1.0" encoding="UTF-8"?>\n<Response code="400" '
+                'status="You\'re already sharing this server with dup@example.com. '
+                'Please edit your existing share."/>'
+            ),
+        )
+
+    client = client_with(handler)
+    try:
+        with pytest.raises(PlexError, match="already been invited") as info:
+            await client.share("dup@example.com", [99])
+        assert "<?xml" not in str(info.value)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_error_parses_xml_status():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, text='<Response code="400" status="Something broke"/>')
+
+    client = client_with(handler)
+    try:
+        with pytest.raises(PlexError, match=r"^Plex API error 400: Something broke$"):
+            await client.share("x@example.com", [99])
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_share_already_shared_maps_to_friendly_error():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(422, text="<error/>")
